@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Lint, typecheck, and test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format check
+        run: ruff format --check .
+
+      - name: Pyright
+        run: pyright
+
+      - name: Mypy
+        run: mypy src tests scripts examples
+
+      - name: Pytest
+        run: pytest -v
+
+  package:
+    name: Build, twine check, and clean wheel smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build and twine
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Validate distributions with twine
+        run: twine check --strict dist/*
+
+      - name: Clean-room wheel install smoke test
+        run: |
+          WHEEL_PATH="$(realpath dist/*.whl)"
+          python -m venv /tmp/smoke-venv
+          cd /tmp
+          /tmp/smoke-venv/bin/pip install --upgrade pip
+          /tmp/smoke-venv/bin/pip install "$WHEEL_PATH"
+          /tmp/smoke-venv/bin/python - <<'PY'
+          import pathlib
+          import smolagents_gmicloud
+          from smolagents_gmicloud import GMICloudModel, GMIRouterModel, __version__
+
+          pkg_dir = pathlib.Path(smolagents_gmicloud.__file__).parent
+          assert (pkg_dir / "py.typed").is_file(), "py.typed marker missing from wheel"
+          assert __version__ == "0.1.0"
+
+          model = GMICloudModel(api_key="test-key-smoke")
+          router = GMIRouterModel(mode="balanced", api_key="test-key-smoke")
+          assert "test-key-smoke" not in repr(model)
+          assert "test-key-smoke" not in repr(router)
+          model.close()
+          router.close()
+          print("Clean-room wheel smoke test passed:", __version__)
+          PY
