@@ -6,7 +6,7 @@ Standalone model provider connecting [Hugging Face `smolagents`](https://github.
 
 - **`GMICloudModel`**: Native `smolagents.OpenAIModel` subclass pre-configured for `https://api.gmi-serving.com/v1` with `GMI_API_KEY` and optional `X-Organization-ID` (`GMI_ORG_ID`). Works with `CodeAgent`, `ToolCallingAgent`, tool calling, streaming (`generate_stream()`), and direct `generate()` calls.
 - **Model Discovery**: `GMICloudModel.list_models()` queries `GET /models` and returns typed `GMIModelInfo` entries with strict JSON validation.
-- **`GMIRouterModel`**: Native `smolagents.Model` subclass calling GMI Router (`POST https://console.gmicloud.ai/api/v1/ie/recommendation/autoroute`) across `cost`, `balanced`, and `quality` routing modes with both non-streaming JSON and SSE streaming support.
+- **`GMIRouterModel`**: Native `smolagents.Model` subclass calling text-only GMI Router (`POST https://console.gmicloud.ai/api/v1/ie/recommendation/autoroute`) across `cost`, `balanced`, and `quality` routing modes with both non-streaming JSON and SSE streaming support (use with `CodeAgent` or direct calls; use `GMICloudModel` for native tool calling or `ToolCallingAgent`).
 - **Routing Observability**: Captures typed `GMIRoutingMetadata` (`selected_model`, `task_type`, `selected_mode`, `fallback_models`, `recommendation_id`, including `X-Recommendation-ID` header fallback) on `last_routing_metadata` and optional `on_routing_metadata` callbacks.
 - **Hardened Configuration & Error Handling**: Strict header and URL validation, `follow_redirects=False` on HTTP calls, 64 KiB cap on error body reads, typed `GMICloudError` exceptions, and automatic credential redaction across `repr()`, `to_dict()`, error messages, and tracebacks.
 
@@ -54,10 +54,10 @@ Curated model constants exported from `smolagents_gmicloud`:
 from smolagents import CodeAgent
 from smolagents_gmicloud import GMICloudModel, MODEL_DEEPSEEK_V4_FLASH
 
-model = GMICloudModel(model_id=MODEL_DEEPSEEK_V4_FLASH)
-agent = CodeAgent(tools=[], model=model)
-result = agent.run("Compute the sum of squares from 1 to 10.")
-print(result)
+with GMICloudModel(model_id=MODEL_DEEPSEEK_V4_FLASH) as model:
+    agent = CodeAgent(tools=[], model=model)
+    result = agent.run("Compute the sum of squares from 1 to 10.")
+    print(result)
 ```
 
 ### `ToolCallingAgent` with `GMICloudModel`
@@ -78,9 +78,9 @@ def multiply(a: int, b: int) -> int:
     return a * b
 
 
-model = GMICloudModel(model_id=MODEL_DEEPSEEK_V4_FLASH)
-agent = ToolCallingAgent(tools=[multiply], model=model)
-print(agent.run("What is 37 multiplied by 43?"))
+with GMICloudModel(model_id=MODEL_DEEPSEEK_V4_FLASH) as model:
+    agent = ToolCallingAgent(tools=[multiply], model=model)
+    print(agent.run("What is 37 multiplied by 43?"))
 ```
 
 ### Streaming Responses
@@ -90,11 +90,11 @@ Both `GMICloudModel` and `GMIRouterModel` implement `generate_stream()` yielding
 ```python
 from smolagents_gmicloud import GMICloudModel
 
-model = GMICloudModel()
-for delta in model.generate_stream([{"role": "user", "content": "Write a haiku about GPUs."}]):
-    if delta.content:
-        print(delta.content, end="", flush=True)
-print()
+with GMICloudModel() as model:
+    for delta in model.generate_stream([{"role": "user", "content": "Write a haiku about GPUs."}]):
+        if delta.content:
+            print(delta.content, end="", flush=True)
+    print()
 ```
 
 ### Model Discovery
@@ -102,18 +102,20 @@ print()
 ```python
 from smolagents_gmicloud import GMICloudModel
 
-model = GMICloudModel()
-for info in model.list_models():
-    print(info.id)
+with GMICloudModel() as model:
+    for info in model.list_models():
+        print(info.id)
 ```
 
 ## GMI Router (`/autoroute`)
 
-`GMIRouterModel` routes each request automatically using one of three modes:
+`GMIRouterModel` targets text-only `/autoroute` requests and routes each request automatically using one of three modes:
 
 - `"cost"`: favors lower-cost models suited to the prompt
 - `"balanced"`: balances latency, cost, and quality (default)
 - `"quality"`: favors higher-capability models for harder tasks
+
+Use `GMIRouterModel` with `CodeAgent` or direct `generate()` / `generate_stream()` calls. Native tool calling (`tools_to_call_from` / `ToolCallingAgent`), `response_format`, non-text content blocks (such as images), and OpenAI generation kwargs (such as `temperature` or `max_tokens`) are not supported by `/autoroute` and raise `GMIConfigError` — use `GMICloudModel` for those workflows. Per-call `mode` and `timeout` overrides are supported.
 
 ```python
 from smolagents import CodeAgent
@@ -127,11 +129,11 @@ def log_route(meta: GMIRoutingMetadata) -> None:
     )
 
 
-model = GMIRouterModel(mode="balanced", on_routing_metadata=log_route)
-agent = CodeAgent(tools=[], model=model)
-answer = agent.run("Calculate the 12th Fibonacci number.")
-print(answer)
-print("Last routing decision:", model.last_routing_metadata)
+with GMIRouterModel(mode="balanced", on_routing_metadata=log_route) as model:
+    agent = CodeAgent(tools=[], model=model)
+    answer = agent.run("Calculate the 12th Fibonacci number.")
+    print(answer)
+    print("Last routing decision:", model.last_routing_metadata)
 ```
 
 ### Timeouts
@@ -156,9 +158,9 @@ All package errors inherit from `GMICloudError`:
 from smolagents_gmicloud import GMIAuthError, GMICloudError, GMICloudModel
 
 try:
-    model = GMICloudModel()
-    reply = model.generate([{"role": "user", "content": "Hello"}])
-    print(reply.content)
+    with GMICloudModel() as model:
+        reply = model.generate([{"role": "user", "content": "Hello"}])
+        print(reply.content)
 except GMIAuthError as exc:
     print(f"Check GMI_API_KEY (HTTP {exc.status_code}): {exc.message}")
 except GMICloudError as exc:

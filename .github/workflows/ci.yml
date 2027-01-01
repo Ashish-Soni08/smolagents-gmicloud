@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -73,24 +76,29 @@ jobs:
       - name: Clean-room wheel install smoke test
         run: |
           WHEEL_PATH="$(realpath dist/*.whl)"
+          PYPROJECT_PATH="$(realpath pyproject.toml)"
           python -m venv /tmp/smoke-venv
           cd /tmp
           /tmp/smoke-venv/bin/pip install --upgrade pip
           /tmp/smoke-venv/bin/pip install "$WHEEL_PATH"
-          /tmp/smoke-venv/bin/python - <<'PY'
+          PYPROJECT_PATH="$PYPROJECT_PATH" /tmp/smoke-venv/bin/python - <<'PY'
+          import os
           import pathlib
+          import tomllib
           import smolagents_gmicloud
           from smolagents_gmicloud import GMICloudModel, GMIRouterModel, __version__
 
           pkg_dir = pathlib.Path(smolagents_gmicloud.__file__).parent
           assert (pkg_dir / "py.typed").is_file(), "py.typed marker missing from wheel"
-          assert __version__ == "0.1.0"
+          with open(os.environ["PYPROJECT_PATH"], "rb") as fh:
+              expected_version = tomllib.load(fh)["project"]["version"]
+          assert __version__ == expected_version
 
-          model = GMICloudModel(api_key="test-key-smoke")
-          router = GMIRouterModel(mode="balanced", api_key="test-key-smoke")
-          assert "test-key-smoke" not in repr(model)
-          assert "test-key-smoke" not in repr(router)
-          model.close()
-          router.close()
+          with (
+              GMICloudModel(api_key="test-key-smoke") as model,
+              GMIRouterModel(mode="balanced", api_key="test-key-smoke") as router,
+          ):
+              assert "test-key-smoke" not in repr(model)
+              assert "test-key-smoke" not in repr(router)
           print("Clean-room wheel smoke test passed:", __version__)
           PY

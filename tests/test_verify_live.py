@@ -184,3 +184,37 @@ def test_verify_live_fails_on_missing_router_selected_model() -> None:
             model=model,
             router_factory=_make_router_subclass(missing_model_router),
         )
+
+
+def test_verify_live_allows_omitted_selected_mode() -> None:
+    def ie_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": MODEL_DEEPSEEK_V4_FLASH}]})
+        return httpx.Response(200, json=make_chat_completion_payload(content="PONG"))
+
+    def omitted_mode_router(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": MODEL_DEEPSEEK_V4_FLASH,
+                "message": {"role": "assistant", "content": "OK"},
+                "routing_metadata": {
+                    "selected_model": MODEL_DEEPSEEK_V4_FLASH,
+                    "recommendation_id": "rec-no-mode",
+                },
+            },
+        )
+
+    with (
+        make_mock_client(ie_handler) as http_client,
+        GMICloudModel(
+            api_key=TEST_API_KEY, base_url=TEST_BASE_URL, http_client=http_client
+        ) as model,
+    ):
+        lines = verify_live.run_live_checks(
+            model=model,
+            router_factory=_make_router_subclass(omitted_mode_router),
+        )
+
+    assert len(lines) == 4
+    assert all(line.startswith("[PASS]") for line in lines)

@@ -67,6 +67,14 @@ def test_validate_header_value_accepts_clean_ascii() -> None:
         "https://user:pass@api.gmi-serving.com/v1",
         "https://api.gmi-serving.com/v1?key=secret",
         "https://api.gmi-serving.com/v1#frag",
+        "https://api.gmi-serving.com:notaport/v1",
+        "https://api.gmi-serving.com:99999/v1",
+        "https://api.gmi-serving.com:0/v1",
+        "https://api.gmi-serving.com:80:80/v1",
+        "https://api.gmi-serving.com/v1 /evil",
+        "https://api.gmi-serving.com/v1\t/evil",
+        "https://api.gmi serving.com/v1",
+        "https://api.gmi-serving.com/v1\x00/evil",
     ],
 )
 def test_validate_base_url_rejects_unsafe_values(bad_url: str) -> None:
@@ -112,6 +120,7 @@ def test_config_from_env_uses_environment_variables(monkeypatch: pytest.MonkeyPa
         "X-Organization-ID": "org_test_99",
     }
     assert "gmi_env_key_12345" not in repr(cfg)
+    assert "org_test_99" not in repr(cfg)
     assert "[REDACTED]" in repr(cfg)
 
 

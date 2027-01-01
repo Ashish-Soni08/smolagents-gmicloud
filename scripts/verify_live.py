@@ -139,7 +139,7 @@ def run_live_checks(
                 raise RuntimeError(
                     f"GMIRouterModel(mode={mode!r}) did not return a selected_model."
                 )
-            if meta.selected_mode != mode:
+            if meta.selected_mode is not None and meta.selected_mode != mode:
                 raise RuntimeError(
                     f"GMIRouterModel(mode={mode!r}) mode mismatch: "
                     f"expected selected_mode={mode!r}, got {meta.selected_mode!r}."

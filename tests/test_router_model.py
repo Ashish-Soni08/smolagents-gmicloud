@@ -429,3 +429,317 @@ def test_router_http_status_and_config_errors(monkeypatch: pytest.MonkeyPatch) -
         assert restored.timeout == 300.0
     finally:
         restored.close()
+
+
+@pytest.mark.parametrize(
+    "bad_sse",
+    [
+        b'data: {"choices": [{"delta": {"content": "hello \xff\xfe world"}}]}\n\ndata: [DONE]\n\n',
+        b'data: {"choices": [{"delta": {"content": "\xe2\x9c',
+    ],
+)
+def test_router_stream_rejects_invalid_and_truncated_utf8(bad_sse: bytes) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=bad_sse, headers={"Content-Type": "text/event-stream"})
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            http_client=http_client,
+        ) as router,
+        pytest.raises(GMIStreamError, match="UTF-8"),
+    ):
+        list(router.generate_stream([{"role": "user", "content": "Hi"}]))
+
+
+def test_router_stream_handles_split_multibyte_utf8_and_cr_crlf_line_endings() -> None:
+    class ChunkedSSEStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            # Split multi-byte UTF-8 checkmark (U+2713 = E2 9C 93) and split CRLF across chunks,
+            # plus CR-only framing for the [DONE] sentinel.
+            yield b'data: {"choices": [{"delta": {"content": "ok \xe2\x9c'
+            yield b'\x93"}}]}\r'
+            yield b"\n\r\n"
+            yield b"data: [DONE]\r\r"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=ChunkedSSEStream(),
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            http_client=http_client,
+        ) as router,
+    ):
+        deltas = list(router.generate_stream([{"role": "user", "content": "Hi"}]))
+
+    assert agglomerate_stream_deltas(deltas).content == "ok \u2713"
+
+
+def test_iter_sse_events_from_bytes_spec_compliance() -> None:
+    from smolagents_gmicloud._http import iter_sse_events_from_bytes
+
+    chunks = iter(
+        [
+            b"\xef\xbb\xbf",  # UTF-8 BOM
+            b"data:  two leading spaces\r",
+            b"\n\r\n",
+            b"event: error\r\r",
+            b"data: line1\rdata: line2\r\r",
+        ]
+    )
+    events = list(iter_sse_events_from_bytes(chunks))
+    assert events == [
+        (None, " two leading spaces"),
+        ("error", ""),
+        (None, "line1\nline2"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_sse",
+    [
+        b'data: {"choices": [{"delta": {"content": "half"}}]}\n\n',
+        b'data: {"choices": [{"delta": {"content": "partial"}, "finish_reason": ""}]}\n\n',
+        b"data: [DONE]\n\n",
+        b"event: error\n\n",
+        b"event: error\ndata: \n\n",
+    ],
+)
+def test_router_stream_rejects_eof_truncation_done_only_and_empty_error_event(
+    bad_sse: bytes,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=bad_sse, headers={"Content-Type": "text/event-stream"})
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            http_client=http_client,
+        ) as router,
+        pytest.raises(GMIStreamError),
+    ):
+        list(router.generate_stream([{"role": "user", "content": "Hi"}]))
+
+
+def test_router_stream_accepts_non_empty_finish_reason_without_done() -> None:
+    sse = make_sse_bytes(
+        [
+            (None, {"choices": [{"delta": {"content": "Complete"}, "finish_reason": "stop"}]}),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            http_client=http_client,
+        ) as router,
+    ):
+        deltas = list(router.generate_stream([{"role": "user", "content": "Hi"}]))
+
+    assert agglomerate_stream_deltas(deltas).content == "Complete"
+
+
+def test_router_stream_null_routing_metadata_does_not_wipe_valid_metadata() -> None:
+    sse = make_sse_bytes(
+        [
+            (
+                "routing_metadata",
+                {
+                    "selected_model": MODEL_DEEPSEEK_V4_PRO,
+                    "task_type": "reasoning",
+                    "selected_mode": "quality",
+                },
+            ),
+            (
+                None,
+                {
+                    "choices": [{"delta": {"content": "Hello"}}],
+                    "routing_metadata": None,
+                },
+            ),
+            (None, "[DONE]"),
+        ]
+    )
+
+    callback_events: list[GMIRoutingMetadata] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMIRouterModel(
+            mode="quality",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            on_routing_metadata=callback_events.append,
+            http_client=http_client,
+        ) as router,
+    ):
+        deltas = list(router.generate_stream([{"role": "user", "content": "Hi"}]))
+
+    assert agglomerate_stream_deltas(deltas).content == "Hello"
+    assert len(callback_events) == 1
+    assert router.last_routing_metadata is not None
+    assert router.last_routing_metadata.selected_model == MODEL_DEEPSEEK_V4_PRO
+    assert router.last_routing_metadata.task_type == "reasoning"
+
+
+def test_router_stream_preserves_frame_model_fallback_when_no_metadata_event() -> None:
+    sse = make_sse_bytes(
+        [
+            (
+                None,
+                {
+                    "model": MODEL_DEEPSEEK_V4_FLASH,
+                    "choices": [{"delta": {"content": "Fallback model"}}],
+                },
+            ),
+            (None, "[DONE]"),
+        ]
+    )
+
+    callback_events: list[GMIRoutingMetadata] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            on_routing_metadata=callback_events.append,
+            http_client=http_client,
+        ) as router,
+    ):
+        deltas = list(router.generate_stream([{"role": "user", "content": "Hi"}]))
+
+    assert agglomerate_stream_deltas(deltas).content == "Fallback model"
+    assert len(callback_events) == 1
+    assert router.last_routing_metadata is not None
+    assert router.last_routing_metadata.selected_model == MODEL_DEEPSEEK_V4_FLASH
+
+
+def test_router_stream_propagates_user_callback_and_consumer_exceptions() -> None:
+    sse = make_sse_bytes(
+        [
+            ("routing_metadata", {"selected_model": MODEL_DEEPSEEK_V4_FLASH}),
+            (None, {"choices": [{"delta": {"content": "hi"}}]}),
+            (None, "[DONE]"),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    def bad_callback(meta: GMIRoutingMetadata) -> None:
+        raise ValueError("user callback bug")
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            on_routing_metadata=bad_callback,
+            http_client=http_client,
+        ) as router,
+        pytest.raises(ValueError, match="user callback bug"),
+    ):
+        list(router.generate_stream([{"role": "user", "content": "Hi"}]))
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            http_client=http_client,
+        ) as router,
+        pytest.raises(RuntimeError, match="consumer boom"),
+    ):
+        for delta in router.generate_stream([{"role": "user", "content": "Hi"}]):
+            assert delta.content == "hi"
+            raise RuntimeError("consumer boom")
+
+
+def test_router_rejects_tools_unsupported_kwargs_and_non_text_blocks() -> None:
+    from smolagents import tool
+
+    @tool
+    def add(a: int, b: int) -> int:
+        """Add two integers.
+
+        Args:
+            a: First integer.
+            b: Second integer.
+        """
+        return a + b
+
+    with pytest.raises(GMIConfigError, match="temperature"):
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            temperature=0.2,
+        )
+
+    def fail_if_called(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("HTTP call should not be made for invalid router arguments")
+
+    with (
+        make_mock_client(fail_if_called) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            http_client=http_client,
+        ) as router,
+    ):
+        with pytest.raises(GMIConfigError, match="tools_to_call_from"):
+            router.generate([{"role": "user", "content": "Hi"}], tools_to_call_from=[add])
+        with pytest.raises(GMIConfigError, match="tools_to_call_from"):
+            list(
+                router.generate_stream(
+                    [{"role": "user", "content": "Hi"}], tools_to_call_from=[add]
+                )
+            )
+        with pytest.raises(GMIConfigError, match="max_tokens, temperature"):
+            router.generate(
+                [{"role": "user", "content": "Hi"}],
+                temperature=0.1,
+                max_tokens=50,
+            )
+        with pytest.raises(GMIConfigError, match="temperature"):
+            list(router.generate_stream([{"role": "user", "content": "Hi"}], temperature=0.1))
+        with pytest.raises(GMIConfigError, match="input_image"):
+            router.generate(
+                [
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": "https://img.test/a.png"}],
+                    }
+                ]
+            )

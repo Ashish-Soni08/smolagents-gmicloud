@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Callable, Generator, Sequence
 from typing import Any
@@ -26,15 +27,17 @@ from ._config import (
     validate_timeout,
 )
 from ._http import (
-    decode_json_response,
+    HTTP_CLIENT_ERRORS,
+    _StopSequenceFilter,
     format_messages_for_autoroute,
-    iter_sse_events,
+    iter_sse_events_from_bytes,
     map_httpx_exception,
     raise_for_gmi_status,
-    strip_secret_kwargs,
+    redact_optional_header,
+    send_json_request,
+    validate_http_client,
 )
 from .exceptions import (
-    GMICloudError,
     GMIConfigError,
     GMIInvalidResponseError,
     GMIStreamError,
@@ -69,6 +72,17 @@ def _extract_stream_error_message(error_field: Any) -> str:
     return "GMI Router stream reported an error."
 
 
+def _frame_has_finish_reason(frame: dict[str, Any]) -> bool:
+    choices = frame.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            fr = first.get("finish_reason")
+            if isinstance(fr, str) and bool(fr.strip()):
+                return True
+    return False
+
+
 class GMIRouterModel(Model):
     """Hugging Face `smolagents` model backed by GMI Router (`POST /autoroute`).
 
@@ -76,8 +90,11 @@ class GMIRouterModel(Model):
     `quality` routing modes and returns typed `GMIRoutingMetadata` describing the chosen
     model, task type, fallbacks, and recommendation ID.
 
-    Works directly with `generate()` / `generate_stream()` as well as `CodeAgent` (which
-    executes Python code blocks emitted in assistant text).
+    Targets text-only `/autoroute` requests. Works directly with `generate()` /
+    `generate_stream()` as well as `CodeAgent` (which executes Python code blocks emitted
+    in assistant text). Native tool calling (`tools_to_call_from` / `ToolCallingAgent`),
+    `response_format`, image blocks, and custom OpenAI generation kwargs are not supported
+    by `/autoroute` and raise `GMIConfigError` — use `GMICloudModel` for those workflows.
 
     Timeout note:
         The client default timeout is `120.0` seconds. GMI Router's server-side window for
@@ -93,12 +110,11 @@ class GMIRouterModel(Model):
             to `GMI_ORG_ID`.
         timeout: Client HTTP timeout in seconds (default `120.0`).
         on_routing_metadata: Optional callback invoked whenever routing metadata is received.
-        http_client: Optional custom `httpx.Client` (useful for pooling, proxies, or testing).
+        http_client: Optional custom `httpx.Client` (must have `follow_redirects=False`).
         custom_role_conversions: Optional mapping of `smolagents` roles to wire roles.
         requests_per_minute: Optional client-side rate limit in requests per minute.
         model_id: Optional display identifier used by `smolagents` logging (defaults to
             `f"gmi-router/{mode}"`).
-        **kwargs: Additional non-secret metadata stored on the model.
     """
 
     def __init__(
@@ -116,7 +132,15 @@ class GMIRouterModel(Model):
         model_id: str | None = None,
         **kwargs: Any,
     ) -> None:
+        if kwargs:
+            unsupported = ", ".join(sorted(kwargs))
+            raise GMIConfigError(
+                f"GMIRouterModel (/autoroute) does not support parameter(s): {unsupported}. "
+                "Use GMICloudModel when you need custom OpenAI generation parameters."
+            )
+
         validated_mode = validate_routing_mode(mode)
+        validated_http_client = validate_http_client(http_client)
         self._config = GMICloudConfig.from_env(
             api_key=api_key,
             router_base_url=router_base_url,
@@ -130,10 +154,11 @@ class GMIRouterModel(Model):
         self.custom_role_conversions = dict(custom_role_conversions or {})
         self.last_routing_metadata: GMIRoutingMetadata | None = None
         self._on_routing_metadata = on_routing_metadata
-        self._owns_http_client = http_client is None
+        self._requests_per_minute = requests_per_minute
+        self._owns_http_client = validated_http_client is None
         self._http_client: httpx.Client = (
-            http_client
-            if http_client is not None
+            validated_http_client
+            if validated_http_client is not None
             else httpx.Client(timeout=self._config.timeout, follow_redirects=False)
         )
         self.rate_limiter = RateLimiter(requests_per_minute)
@@ -142,7 +167,6 @@ class GMIRouterModel(Model):
         super().__init__(
             model_id=effective_model_id,
             flatten_messages_as_text=True,
-            **strip_secret_kwargs(kwargs),
         )
 
     @property
@@ -176,7 +200,6 @@ class GMIRouterModel(Model):
     def to_dict(self) -> dict[str, Any]:
         """Serialize non-secret router configuration to a JSON-compatible dictionary."""
         data: dict[str, Any] = {
-            **strip_secret_kwargs(self.kwargs),
             "model_id": self.model_id,
             "mode": self.mode,
             "router_base_url": self._config.router_base_url,
@@ -186,6 +209,8 @@ class GMIRouterModel(Model):
             data["organization_id"] = self._config.organization_id
         if self.custom_role_conversions:
             data["custom_role_conversions"] = dict(self.custom_role_conversions)
+        if self._requests_per_minute is not None:
+            data["requests_per_minute"] = self._requests_per_minute
         return data
 
     @classmethod
@@ -197,6 +222,33 @@ class GMIRouterModel(Model):
         self.last_routing_metadata = metadata
         if self._on_routing_metadata is not None:
             self._on_routing_metadata(metadata)
+
+    def _validate_call_args(
+        self,
+        *,
+        response_format: dict[str, Any] | None,
+        tools_to_call_from: list[Tool] | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[RoutingMode | None, float | None]:
+        if response_format is not None:
+            raise GMIConfigError("GMIRouterModel does not support response_format.")
+        if tools_to_call_from:
+            raise GMIConfigError(
+                "GMIRouterModel (/autoroute) does not support native tool calling "
+                "(tools_to_call_from). Use CodeAgent with GMIRouterModel, or use "
+                "GMICloudModel with ToolCallingAgent."
+            )
+
+        remaining = dict(kwargs)
+        mode_override = remaining.pop("mode", None)
+        timeout_override = remaining.pop("timeout", None)
+        if remaining:
+            unsupported = ", ".join(sorted(remaining))
+            raise GMIConfigError(
+                f"GMIRouterModel (/autoroute) does not support generation parameter(s): "
+                f"{unsupported}. Only 'mode' and 'timeout' are supported."
+            )
+        return mode_override, timeout_override
 
     def _build_request(
         self,
@@ -230,12 +282,11 @@ class GMIRouterModel(Model):
         **kwargs: Any,
     ) -> ChatMessage:
         """Run a non-streaming completion through GMI Router `POST /autoroute`."""
-        del tools_to_call_from
-        if response_format is not None:
-            raise GMIConfigError("GMIRouterModel does not support response_format.")
-
-        mode_override = kwargs.pop("mode", None)
-        timeout_override = kwargs.pop("timeout", None)
+        mode_override, timeout_override = self._validate_call_args(
+            response_format=response_format,
+            tools_to_call_from=tools_to_call_from,
+            kwargs=kwargs,
+        )
         payload, effective_timeout = self._build_request(
             messages,
             stream=False,
@@ -243,25 +294,22 @@ class GMIRouterModel(Model):
             timeout=timeout_override,
         )
         self.rate_limiter.throttle()
-        secrets = (self._config.api_key,)
+        secrets = self._config.secrets()
 
-        try:
-            response = self._http_client.post(
-                self.autoroute_url,
-                json=payload,
-                headers=self._config.auth_headers(),
-                timeout=effective_timeout,
-                follow_redirects=False,
-            )
-        except GMICloudError:
-            raise
-        except Exception as exc:
-            raise map_httpx_exception(exc, secrets=secrets, is_stream=False) from None
+        body, response_headers = send_json_request(
+            self._http_client,
+            "POST",
+            self.autoroute_url,
+            headers=self._config.auth_headers(),
+            timeout=effective_timeout,
+            context="POST /autoroute",
+            secrets=secrets,
+            json_body=payload,
+        )
 
-        raise_for_gmi_status(response, secrets=secrets)
-        body = decode_json_response(response, context="POST /autoroute", secrets=secrets)
-
-        header_rec_id = response.headers.get("X-Recommendation-ID")
+        header_rec_id = redact_optional_header(
+            response_headers.get("X-Recommendation-ID"), secrets=secrets
+        )
         model_field = body.get("model")
         fallback_model = model_field if isinstance(model_field, str) else None
 
@@ -303,12 +351,11 @@ class GMIRouterModel(Model):
         **kwargs: Any,
     ) -> Generator[ChatMessageStreamDelta, None, None]:
         """Stream SSE completion deltas from GMI Router `POST /autoroute`."""
-        del tools_to_call_from
-        if response_format is not None:
-            raise GMIConfigError("GMIRouterModel does not support response_format.")
-
-        mode_override = kwargs.pop("mode", None)
-        timeout_override = kwargs.pop("timeout", None)
+        mode_override, timeout_override = self._validate_call_args(
+            response_format=response_format,
+            tools_to_call_from=tools_to_call_from,
+            kwargs=kwargs,
+        )
         payload, effective_timeout = self._build_request(
             messages,
             stream=True,
@@ -316,129 +363,152 @@ class GMIRouterModel(Model):
             timeout=timeout_override,
         )
         self.rate_limiter.throttle()
-        secrets = (self._config.api_key,)
+        secrets = self._config.secrets()
 
-        active_stops = [s for s in (stop_sequences or []) if s]
-        max_stop_len = max((len(s) for s in active_stops), default=0)
-        pending_text = ""
-        stopped = False
-        saw_any_frame = False
+        stop_filter = _StopSequenceFilter(stop_sequences)
+        saw_data_frame = False
+        saw_done = False
+        saw_finish_reason = False
         recorded_metadata = False
+        fallback_model: str | None = None
+        header_rec_id: str | None = None
 
+        stream_cm = self._http_client.stream(
+            "POST",
+            self.autoroute_url,
+            json=payload,
+            headers={
+                **self._config.auth_headers(),
+                "Accept": "text/event-stream",
+            },
+            timeout=effective_timeout,
+            follow_redirects=False,
+        )
         try:
-            with self._http_client.stream(
-                "POST",
-                self.autoroute_url,
-                json=payload,
-                headers={
-                    **self._config.auth_headers(),
-                    "Accept": "text/event-stream",
-                },
-                timeout=effective_timeout,
-                follow_redirects=False,
-            ) as response:
-                raise_for_gmi_status(response, secrets=secrets)
-                header_rec_id = response.headers.get("X-Recommendation-ID")
-
-                for event_name, data_str in iter_sse_events(response.iter_lines()):
-                    stripped_data = data_str.strip()
-                    if not stripped_data and event_name is None:
-                        continue
-
-                    if stripped_data == "[DONE]":
-                        saw_any_frame = True
-                        break
-
-                    if event_name == "error":
-                        detail = _parse_error_event_payload(stripped_data, secrets=secrets)
-                        raise GMIStreamError(detail)
-
-                    try:
-                        frame = json.loads(stripped_data)
-                    except json.JSONDecodeError:
-                        raise GMIStreamError(
-                            "GMI Router SSE stream returned invalid JSON."
-                        ) from None
-
-                    if not isinstance(frame, dict):
-                        raise GMIStreamError("GMI Router SSE stream frame must be a JSON object.")
-
-                    saw_any_frame = True
-
-                    if frame.get("error") is not None:
-                        err_msg = redact_credentials(
-                            _extract_stream_error_message(frame["error"]),
-                            secrets=secrets,
-                        )
-                        raise GMIStreamError(f"GMI Router stream error: {err_msg}")
-
-                    if event_name == "routing_metadata" or "routing_metadata" in frame:
-                        meta_payload = frame.get("routing_metadata", frame)
-                        frame_model = frame.get("model")
-                        metadata = GMIRoutingMetadata.from_payload(
-                            meta_payload,
-                            header_recommendation_id=header_rec_id,
-                            fallback_model=frame_model if isinstance(frame_model, str) else None,
-                        )
-                        self._record_routing_metadata(metadata)
-                        recorded_metadata = True
-                        if "choices" not in frame and "usage" not in frame:
-                            continue
-
-                    token_usage = _extract_dict_usage(frame.get("usage"))
-                    if token_usage is not None:
-                        yield ChatMessageStreamDelta(content="", token_usage=token_usage)
-
-                    delta_text = _extract_sse_delta_content(frame)
-                    if delta_text is None:
-                        continue
-
-                    if not active_stops:
-                        yield ChatMessageStreamDelta(content=delta_text)
-                        continue
-
-                    pending_text += delta_text
-                    earliest_idx = -1
-                    for stop_seq in active_stops:
-                        idx = pending_text.find(stop_seq)
-                        if idx != -1 and (earliest_idx == -1 or idx < earliest_idx):
-                            earliest_idx = idx
-                    if earliest_idx != -1:
-                        prefix = pending_text[:earliest_idx]
-                        pending_text = ""
-                        stopped = True
-                        if prefix:
-                            yield ChatMessageStreamDelta(content=prefix)
-                        break
-
-                    safe_len = len(pending_text) - (max_stop_len - 1)
-                    if safe_len > 0:
-                        emit_text = pending_text[:safe_len]
-                        pending_text = pending_text[safe_len:]
-                        yield ChatMessageStreamDelta(content=emit_text)
-
-                if header_rec_id and not recorded_metadata:
-                    self._record_routing_metadata(
-                        GMIRoutingMetadata.from_payload(
-                            None,
-                            header_recommendation_id=header_rec_id,
-                        )
-                    )
-                    recorded_metadata = True
-        except GMICloudError:
-            raise
-        except UnicodeDecodeError:
-            raise GMIStreamError("GMI Router stream returned invalid UTF-8 bytes.") from None
-        except Exception as exc:
+            response = stream_cm.__enter__()
+        except HTTP_CLIENT_ERRORS as exc:
             raise map_httpx_exception(exc, secrets=secrets, is_stream=True) from None
 
-        if not saw_any_frame:
+        try:
+            raise_for_gmi_status(response, secrets=secrets)
+            header_rec_id = redact_optional_header(
+                response.headers.get("X-Recommendation-ID"), secrets=secrets
+            )
+            sse_iter = iter(iter_sse_events_from_bytes(response.iter_bytes()))
+
+            while True:
+                try:
+                    event_name, data_str = next(sse_iter)
+                except StopIteration:
+                    break
+                except UnicodeDecodeError:
+                    raise GMIStreamError(
+                        "GMI Router stream returned invalid UTF-8 bytes."
+                    ) from None
+                except HTTP_CLIENT_ERRORS as exc:
+                    raise map_httpx_exception(exc, secrets=secrets, is_stream=True) from None
+
+                stripped_data = data_str.strip()
+                if event_name == "error":
+                    detail = _parse_error_event_payload(stripped_data, secrets=secrets)
+                    raise GMIStreamError(detail)
+
+                if not stripped_data and event_name is None:
+                    continue
+
+                if stripped_data == "[DONE]":
+                    saw_done = True
+                    break
+
+                try:
+                    frame = json.loads(stripped_data)
+                except json.JSONDecodeError:
+                    raise GMIStreamError("GMI Router SSE stream returned invalid JSON.") from None
+
+                if not isinstance(frame, dict):
+                    raise GMIStreamError("GMI Router SSE stream frame must be a JSON object.")
+
+                saw_data_frame = True
+
+                if frame.get("error") is not None:
+                    err_msg = redact_credentials(
+                        _extract_stream_error_message(frame["error"]),
+                        secrets=secrets,
+                    )
+                    raise GMIStreamError(f"GMI Router stream error: {err_msg}")
+
+                frame_model = frame.get("model")
+                if fallback_model is None and isinstance(frame_model, str) and frame_model.strip():
+                    fallback_model = frame_model.strip()
+
+                if _frame_has_finish_reason(frame):
+                    saw_finish_reason = True
+
+                raw_meta = frame.get("routing_metadata")
+                if event_name == "routing_metadata" or raw_meta is not None:
+                    meta_payload = raw_meta if raw_meta is not None else frame
+                    effective_fallback = (
+                        frame_model
+                        if isinstance(frame_model, str) and frame_model.strip()
+                        else fallback_model
+                    )
+                    metadata = GMIRoutingMetadata.from_payload(
+                        meta_payload,
+                        header_recommendation_id=header_rec_id,
+                        fallback_model=effective_fallback,
+                    )
+                    self._record_routing_metadata(metadata)
+                    recorded_metadata = True
+                    if "choices" not in frame and "usage" not in frame:
+                        continue
+
+                token_usage = _extract_dict_usage(frame.get("usage"))
+                if token_usage is not None:
+                    yield ChatMessageStreamDelta(content="", token_usage=token_usage)
+
+                delta_text = _extract_sse_delta_content(frame)
+                if delta_text is None:
+                    continue
+
+                if not stop_filter.active:
+                    yield ChatMessageStreamDelta(content=delta_text)
+                    continue
+
+                emit_text, matched_stop = stop_filter.feed(delta_text)
+                if matched_stop:
+                    if emit_text:
+                        yield ChatMessageStreamDelta(content=emit_text)
+                    break
+                if emit_text:
+                    yield ChatMessageStreamDelta(content=emit_text)
+        finally:
+            with contextlib.suppress(*HTTP_CLIENT_ERRORS):
+                stream_cm.__exit__(None, None, None)
+
+        if not saw_data_frame:
+            if saw_done:
+                raise GMIStreamError(
+                    "GMI Router stream terminated with [DONE] without emitting any data frames."
+                )
             raise GMIInvalidResponseError(
                 "GMI Router stream closed without emitting any SSE frames."
             )
 
-        if pending_text and not stopped:
-            yield ChatMessageStreamDelta(content=pending_text)
+        if not stop_filter.stopped and not saw_done and not saw_finish_reason:
+            raise GMIStreamError("GMI Router stream ended unexpectedly before completion.")
+
+        if not recorded_metadata and (header_rec_id or fallback_model):
+            self._record_routing_metadata(
+                GMIRoutingMetadata.from_payload(
+                    None,
+                    header_recommendation_id=header_rec_id,
+                    fallback_model=fallback_model,
+                )
+            )
+
+        tail = stop_filter.flush()
+        if tail:
+            yield ChatMessageStreamDelta(content=tail)
 
 
 def _extract_autoroute_message(body: dict[str, Any]) -> tuple[str, str]:
@@ -490,7 +560,7 @@ def _extract_sse_delta_content(frame: dict[str, Any]) -> str | None:
     return None
 
 
-def _parse_error_event_payload(data_str: str, *, secrets: tuple[str, ...]) -> str:
+def _parse_error_event_payload(data_str: str, *, secrets: Sequence[str | None]) -> str:
     if not data_str:
         return "GMI Router stream emitted an error event."
     try:

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import codecs
+import importlib
 import json
-from collections.abc import Iterator, Sequence
+import math
+import re
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, Protocol
 
@@ -26,6 +30,25 @@ from .exceptions import (
 MAX_ERROR_BODY_BYTES = 65_536
 
 _SECRET_KWARG_NAMES = frozenset({"api_key", "token", "authorization", "x-api-key"})
+_SSE_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
+
+
+def _load_http_error_types() -> tuple[type[Exception], ...]:
+    error_types: list[type[Exception]] = [httpx.HTTPError]
+    try:
+        httpx2_mod = importlib.import_module("httpx2")
+    except ImportError:
+        httpx2_mod = None
+    if httpx2_mod is not None:
+        httpx2_error = getattr(httpx2_mod, "HTTPError", None)
+        if isinstance(httpx2_error, type) and issubclass(httpx2_error, Exception):
+            error_types.append(httpx2_error)
+    return tuple(error_types)
+
+
+HTTP_CLIENT_ERRORS: tuple[type[Exception], ...] = _load_http_error_types()
+OPENAI_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (openai.APIError, *HTTP_CLIENT_ERRORS)
+_BODY_READ_ERRORS: tuple[type[Exception], ...] = (*HTTP_CLIENT_ERRORS, OSError)
 
 
 class _ReadableHTTPResponse(Protocol):
@@ -36,6 +59,20 @@ class _ReadableHTTPResponse(Protocol):
     def content(self) -> bytes: ...
 
     def iter_bytes(self) -> Iterator[bytes]: ...
+
+
+def validate_http_client(http_client: httpx.Client | None) -> httpx.Client | None:
+    """Validate that a caller-supplied `httpx.Client` disables automatic redirects."""
+    if http_client is None:
+        return None
+    if not isinstance(http_client, httpx.Client):
+        raise GMIConfigError("http_client must be an httpx.Client instance.")
+    if getattr(http_client, "follow_redirects", False):
+        raise GMIConfigError(
+            "http_client must have follow_redirects=False to prevent leaking "
+            "credentials or organization headers across redirects."
+        )
+    return http_client
 
 
 def read_capped_error_body(
@@ -61,7 +98,7 @@ def read_capped_error_body(
                 chunks.append(chunk)
                 remaining -= len(chunk)
             raw_bytes = b"".join(chunks)
-    except Exception:
+    except _BODY_READ_ERRORS:
         raw_bytes = b""
 
     decoded = raw_bytes.decode("utf-8", errors="replace")
@@ -103,7 +140,71 @@ def _parse_retry_after(header_value: str | None) -> float | None:
         parsed = float(header_value.strip())
     except ValueError:
         return None
-    return parsed if parsed >= 0 else None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+
+
+def redact_optional_header(
+    value: str | None,
+    *,
+    secrets: Sequence[str | None] = (),
+) -> str | None:
+    """Strip and redact an optional response header value."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    return redact_credentials(stripped, secrets=secrets)
+
+
+def _build_status_error(
+    status: int,
+    *,
+    response: _ReadableHTTPResponse | None = None,
+    headers: Mapping[str, str] | None = None,
+    fallback_message: str | None = None,
+    secrets: Sequence[str | None] = (),
+) -> GMICloudError:
+    """Build a typed, credential-redacted `GMICloudError` for a non-2xx HTTP status."""
+    if 300 <= status < 400:
+        return GMIInvalidResponseError(
+            f"Unexpected HTTP redirect (HTTP {status}) from GMI Cloud endpoint."
+        )
+
+    raw_request_id: str | None = None
+    retry_after_header: str | None = None
+    if headers is not None:
+        raw_request_id = headers.get("X-Request-ID") or headers.get("X-Recommendation-ID")
+        retry_after_header = headers.get("Retry-After")
+
+    request_id = redact_optional_header(raw_request_id, secrets=secrets)
+    body = read_capped_error_body(response, secrets=secrets) if response is not None else ""
+    raw_msg = (
+        extract_error_message(body, status) if body else (fallback_message or f"HTTP {status}")
+    )
+    message = redact_credentials(raw_msg, secrets=secrets)
+
+    if status in (401, 403):
+        return GMIAuthError(
+            message,
+            status_code=status,
+            response_body=body or None,
+            request_id=request_id,
+        )
+    if status == 429:
+        return GMIRateLimitError(
+            message,
+            status_code=status,
+            response_body=body or None,
+            request_id=request_id,
+            retry_after=_parse_retry_after(retry_after_header),
+        )
+    return GMIAPIError(
+        message,
+        status_code=status,
+        response_body=body or None,
+        request_id=request_id,
+    )
 
 
 def raise_for_gmi_status(
@@ -112,40 +213,13 @@ def raise_for_gmi_status(
     secrets: Sequence[str | None] = (),
 ) -> None:
     """Raise a typed, credential-redacted `GMICloudError` for non-2xx responses."""
-    status = response.status_code
-    if 200 <= status < 300:
+    if 200 <= response.status_code < 300:
         return
-
-    request_id = response.headers.get("X-Request-ID") or response.headers.get("X-Recommendation-ID")
-    if 300 <= status < 400:
-        raise GMIInvalidResponseError(
-            f"Unexpected HTTP redirect (HTTP {status}) from GMI Cloud endpoint."
-        )
-
-    body = read_capped_error_body(response, secrets=secrets)
-    message = redact_credentials(extract_error_message(body, status), secrets=secrets)
-
-    if status in (401, 403):
-        raise GMIAuthError(
-            message,
-            status_code=status,
-            response_body=body or None,
-            request_id=request_id,
-        )
-    if status == 429:
-        retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-        raise GMIRateLimitError(
-            message,
-            status_code=status,
-            response_body=body or None,
-            request_id=request_id,
-            retry_after=retry_after,
-        )
-    raise GMIAPIError(
-        message,
-        status_code=status,
-        response_body=body or None,
-        request_id=request_id,
+    raise _build_status_error(
+        response.status_code,
+        response=response,
+        headers=response.headers,
+        secrets=secrets,
     )
 
 
@@ -156,6 +230,7 @@ def decode_json_response(
     secrets: Sequence[str | None] = (),
 ) -> dict[str, Any]:
     """Strictly decode a UTF-8 non-empty JSON object response."""
+    del secrets
     try:
         raw_text = response.content.decode("utf-8")
     except UnicodeDecodeError:
@@ -172,6 +247,40 @@ def decode_json_response(
     return parsed
 
 
+def send_json_request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    context: str,
+    secrets: Sequence[str | None] = (),
+    json_body: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], httpx.Headers]:
+    """Send a JSON HTTP request with bounded 64 KiB error reads and strict decoding."""
+    request_kwargs: dict[str, Any] = {
+        "headers": headers,
+        "timeout": timeout,
+        "follow_redirects": False,
+    }
+    if json_body is not None:
+        request_kwargs["json"] = json_body
+
+    try:
+        with client.stream(method, url, **request_kwargs) as response:
+            if not (200 <= response.status_code < 300):
+                raise_for_gmi_status(response, secrets=secrets)
+            response.read()
+            response_headers = httpx.Headers(response.headers)
+            payload = decode_json_response(response, context=context, secrets=secrets)
+            return payload, response_headers
+    except GMICloudError:
+        raise
+    except HTTP_CLIENT_ERRORS as exc:
+        raise map_httpx_exception(exc, secrets=secrets, is_stream=False) from None
+
+
 def map_openai_exception(
     exc: Exception,
     *,
@@ -183,48 +292,18 @@ def map_openai_exception(
         return exc
 
     if isinstance(exc, openai.APIStatusError):
-        status = exc.status_code
         response = exc.response
-        request_id: str | None = None
-        body = ""
-        retry_after: float | None = None
-        if response is not None:
-            request_id = response.headers.get("X-Request-ID") or response.headers.get(
-                "X-Recommendation-ID"
-            )
-            body = read_capped_error_body(response, secrets=secrets)
-            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-        raw_msg = extract_error_message(body, status) if body else str(exc)
-        message = redact_credentials(raw_msg, secrets=secrets)
-        if status in (401, 403):
-            return GMIAuthError(
-                message,
-                status_code=status,
-                response_body=body or None,
-                request_id=request_id,
-            )
-        if status == 429:
-            return GMIRateLimitError(
-                message,
-                status_code=status,
-                response_body=body or None,
-                request_id=request_id,
-                retry_after=retry_after,
-            )
-        if 300 <= status < 400:
-            return GMIInvalidResponseError(
-                f"Unexpected HTTP redirect (HTTP {status}) from GMI Cloud endpoint."
-            )
-        return GMIAPIError(
-            message,
-            status_code=status,
-            response_body=body or None,
-            request_id=request_id,
+        return _build_status_error(
+            exc.status_code,
+            response=response,
+            headers=response.headers if response is not None else None,
+            fallback_message=str(exc),
+            secrets=secrets,
         )
 
     redacted_detail = redact_credentials(str(exc), secrets=secrets) or type(exc).__name__
 
-    if isinstance(exc, (openai.APITimeoutError, openai.APIConnectionError, httpx.HTTPError)):
+    if isinstance(exc, (openai.APITimeoutError, openai.APIConnectionError, *HTTP_CLIENT_ERRORS)):
         if is_stream:
             return GMIStreamError(f"GMI Cloud stream transport error: {redacted_detail}")
         return GMITransportError(f"GMI Cloud transport error: {redacted_detail}")
@@ -253,6 +332,51 @@ def map_httpx_exception(
     if is_stream:
         return GMIStreamError(f"GMI Router stream error: {redacted_detail}")
     return GMITransportError(f"GMI Cloud transport error: {redacted_detail}")
+
+
+def _iter_utf8_lines(chunks: Iterator[bytes]) -> Iterator[str]:
+    """Incrementally decode UTF-8 byte chunks strictly and split on CRLF, LF, or CR."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    buffer = ""
+    pending_cr = False
+    seen_any = False
+
+    def _drain(text: str, *, flush_trailing_cr: bool = False) -> Iterator[str]:
+        nonlocal buffer, pending_cr, seen_any
+        if not text:
+            return
+        if not seen_any:
+            seen_any = True
+            if text.startswith("\ufeff"):
+                text = text[1:]
+        if pending_cr:
+            pending_cr = False
+            if text.startswith("\n"):
+                text = text[1:]
+        if not text:
+            return
+        combined = buffer + text
+        if not flush_trailing_cr and combined.endswith("\r"):
+            pending_cr = True
+            combined = combined[:-1]
+            # The trailing CR already terminated the final segment in `combined`.
+            yield from _SSE_LINE_SPLIT_RE.split(combined)
+            buffer = ""
+            return
+        parts = _SSE_LINE_SPLIT_RE.split(combined)
+        buffer = parts.pop()
+        yield from parts
+
+    for chunk in chunks:
+        if not chunk:
+            continue
+        yield from _drain(decoder.decode(chunk, final=False))
+
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        yield from _drain(tail, flush_trailing_cr=True)
+    if buffer:
+        yield buffer
 
 
 def iter_sse_events(lines: Iterator[str]) -> Iterator[tuple[str | None, str]]:
@@ -286,6 +410,60 @@ def iter_sse_events(lines: Iterator[str]) -> Iterator[tuple[str | None, str]]:
 
     if data_lines or event_name is not None:
         yield (event_name, "\n".join(data_lines))
+
+
+def iter_sse_events_from_bytes(chunks: Iterator[bytes]) -> Iterator[tuple[str | None, str]]:
+    """Strictly decode UTF-8 byte chunks and parse WHATWG SSE events."""
+    yield from iter_sse_events(_iter_utf8_lines(chunks))
+
+
+class _StopSequenceFilter:
+    """Incremental sliding-window stop-sequence filter for streaming text deltas."""
+
+    def __init__(self, stop_sequences: Sequence[str] | None) -> None:
+        self._stops: tuple[str, ...] = tuple(s for s in (stop_sequences or ()) if s)
+        self._max_len: int = max((len(s) for s in self._stops), default=0)
+        self._pending: str = ""
+        self.stopped: bool = False
+
+    @property
+    def active(self) -> bool:
+        return bool(self._stops)
+
+    def feed(self, text: str) -> tuple[str, bool]:
+        """Feed a new text chunk and return `(safe_text_to_emit, matched_stop)`."""
+        if not self._stops:
+            return text, False
+        if self.stopped:
+            return "", True
+
+        self._pending += text
+        earliest_idx = -1
+        for stop_seq in self._stops:
+            idx = self._pending.find(stop_seq)
+            if idx != -1 and (earliest_idx == -1 or idx < earliest_idx):
+                earliest_idx = idx
+
+        if earliest_idx != -1:
+            prefix = self._pending[:earliest_idx]
+            self._pending = ""
+            self.stopped = True
+            return prefix, True
+
+        safe_len = len(self._pending) - (self._max_len - 1)
+        if safe_len > 0:
+            emit_text = self._pending[:safe_len]
+            self._pending = self._pending[safe_len:]
+            return emit_text, False
+        return "", False
+
+    def flush(self) -> str:
+        """Return any buffered trailing text when the stream ends without hitting a stop."""
+        if self.stopped or not self._pending:
+            return ""
+        remaining = self._pending
+        self._pending = ""
+        return remaining
 
 
 def normalize_messages_for_smolagents(
@@ -377,15 +555,27 @@ def _extract_text_content(content: Any, tool_calls: Any) -> str:
     elif isinstance(content, list):
         for element in content:
             if isinstance(element, dict):
-                if isinstance(element.get("text"), str):
-                    parts.append(element["text"])
-                elif element.get("type") in ("image", "image_url"):
+                block_type = element.get("type")
+                if block_type is None or block_type == "text":
+                    text_val = element.get("text")
+                    if isinstance(text_val, str):
+                        parts.append(text_val)
+                    else:
+                        raise GMIConfigError(
+                            "GMIRouterModel text content blocks must include a string 'text' field."
+                        )
+                else:
                     raise GMIConfigError(
                         "GMIRouterModel only supports text messages; "
-                        "image inputs are not supported by /autoroute."
+                        f"content block type {block_type!r} is not supported by /autoroute."
                     )
             elif isinstance(element, str):
                 parts.append(element)
+            else:
+                raise GMIConfigError(
+                    "GMIRouterModel only supports text content blocks; "
+                    f"got {type(element).__name__}."
+                )
     elif content is not None:
         parts.append(str(content))
 
@@ -413,15 +603,22 @@ def strip_secret_kwargs(data: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "HTTP_CLIENT_ERRORS",
     "MAX_ERROR_BODY_BYTES",
+    "OPENAI_TRANSPORT_ERRORS",
+    "_StopSequenceFilter",
     "decode_json_response",
     "extract_error_message",
     "format_messages_for_autoroute",
     "iter_sse_events",
+    "iter_sse_events_from_bytes",
     "map_httpx_exception",
     "map_openai_exception",
     "normalize_messages_for_smolagents",
     "raise_for_gmi_status",
     "read_capped_error_body",
+    "redact_optional_header",
+    "send_json_request",
     "strip_secret_kwargs",
+    "validate_http_client",
 ]

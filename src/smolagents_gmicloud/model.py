@@ -30,14 +30,15 @@ from ._config import (
     validate_timeout,
 )
 from ._http import (
-    decode_json_response,
-    map_httpx_exception,
+    OPENAI_TRANSPORT_ERRORS,
+    _StopSequenceFilter,
     map_openai_exception,
     normalize_messages_for_smolagents,
-    raise_for_gmi_status,
+    send_json_request,
     strip_secret_kwargs,
+    validate_http_client,
 )
-from .exceptions import GMICloudError, GMIConfigError, GMIInvalidResponseError
+from .exceptions import GMICloudError, GMIConfigError, GMIInvalidResponseError, GMIStreamError
 from .types import DEFAULT_MODEL_ID, GMIModelInfo
 
 
@@ -148,8 +149,10 @@ class GMICloudModel(OpenAIModel):
         timeout: Request timeout in seconds (default `120.0`).
         max_retries: Maximum retries performed by the underlying OpenAI HTTP client (default `2`).
         client: Optional pre-configured `openai.OpenAI` client instance.
-        http_client: Optional `httpx.Client` shared by inference requests and `list_models()`.
-        client_kwargs: Additional non-secret keyword arguments passed to `openai.OpenAI`.
+        http_client: Optional `httpx.Client` (must have `follow_redirects=False`) shared by
+            inference requests and `list_models()`.
+        client_kwargs: Additional non-secret keyword arguments passed to `openai.OpenAI`
+            (do not pass `http_client` here; use the top-level `http_client` parameter).
         custom_role_conversions: Optional role conversion map passed to `smolagents`.
         flatten_messages_as_text: Whether to flatten structured messages to plain text.
         requests_per_minute: Optional client-side rate limit in requests per minute.
@@ -179,6 +182,7 @@ class GMICloudModel(OpenAIModel):
     ) -> None:
         validated_model_id = _validate_model_id(model_id)
         validated_retries = _validate_max_retries(max_retries)
+        validated_http_client = validate_http_client(http_client)
 
         if (
             base_url is not None
@@ -190,6 +194,13 @@ class GMICloudModel(OpenAIModel):
             )
         resolved_base_url = base_url if base_url is not None else api_base
 
+        extra_client_kwargs = dict(client_kwargs or {})
+        if "http_client" in extra_client_kwargs:
+            raise GMIConfigError(
+                "Pass http_client directly to GMICloudModel(..., http_client=...) "
+                "instead of inside client_kwargs."
+            )
+
         self._config = GMICloudConfig.from_env(
             api_key=api_key,
             base_url=resolved_base_url,
@@ -197,10 +208,12 @@ class GMICloudModel(OpenAIModel):
             timeout=timeout,
         )
         self._max_retries = validated_retries
-        self._owns_http_client = http_client is None and client is None
+        self._requests_per_minute = requests_per_minute
+        self._retry = retry
+        self._owns_http_client = validated_http_client is None and client is None
         self._http_client: httpx.Client | None = (
-            http_client
-            if http_client is not None
+            validated_http_client
+            if validated_http_client is not None
             else (
                 httpx.Client(timeout=self._config.timeout, follow_redirects=False)
                 if client is None
@@ -208,7 +221,6 @@ class GMICloudModel(OpenAIModel):
             )
         )
 
-        extra_client_kwargs = dict(client_kwargs or {})
         raw_default_headers = extra_client_kwargs.pop("default_headers", None)
         validated_extra_headers: dict[str, str] = {}
         if raw_default_headers is not None:
@@ -302,6 +314,13 @@ class GMICloudModel(OpenAIModel):
             data["organization_id"] = self._config.organization_id
         if self.custom_role_conversions:
             data["custom_role_conversions"] = dict(self.custom_role_conversions)
+        if self._requests_per_minute is not None:
+            data["requests_per_minute"] = self._requests_per_minute
+        if self._retry:
+            data["retry"] = self._retry
+        safe_headers = strip_secret_kwargs(self._extra_headers)
+        if safe_headers:
+            data["client_kwargs"] = {"default_headers": safe_headers}
         return data
 
     @classmethod
@@ -348,17 +367,17 @@ class GMICloudModel(OpenAIModel):
             **kwargs,
         )
         self._apply_rate_limit()
-        secrets = (self._config.api_key,)
+        secrets = self._config.secrets()
 
         try:
             response = self.retryer(self.client.chat.completions.create, **completion_kwargs)
         except GMICloudError:
             raise
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             raise GMIInvalidResponseError(
-                "GMI Cloud chat completion returned invalid JSON."
+                "GMI Cloud chat completion returned invalid JSON or UTF-8."
             ) from None
-        except Exception as exc:
+        except OPENAI_TRANSPORT_ERRORS as exc:
             raise map_openai_exception(exc, secrets=secrets, is_stream=False) from None
 
         choices = getattr(response, "choices", None)
@@ -416,7 +435,7 @@ class GMICloudModel(OpenAIModel):
         completion_kwargs.setdefault("stream_options", {"include_usage": True})
 
         self._apply_rate_limit()
-        secrets = (self._config.api_key,)
+        secrets = self._config.secrets()
 
         try:
             stream = self.retryer(
@@ -426,20 +445,38 @@ class GMICloudModel(OpenAIModel):
             )
         except GMICloudError:
             raise
-        except Exception as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise GMIInvalidResponseError(
+                "GMI Cloud stream returned invalid JSON or UTF-8."
+            ) from None
+        except OPENAI_TRANSPORT_ERRORS as exc:
             raise map_openai_exception(exc, secrets=secrets, is_stream=True) from None
 
         active_stops = (
-            [s for s in stop_sequences if s]
+            stop_sequences
             if stop_sequences is not None and not self.supports_stop_parameter
             else []
         )
-        max_stop_len = max((len(s) for s in active_stops), default=0)
-        pending_text = ""
-        stopped = False
+        stop_filter = _StopSequenceFilter(active_stops)
+        saw_any_event = False
+        stream_iter = iter(stream)
 
         try:
-            for event in stream:
+            while True:
+                try:
+                    event = next(stream_iter)
+                except StopIteration:
+                    break
+                except GMICloudError:
+                    raise
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    raise GMIStreamError(
+                        "GMI Cloud stream emitted invalid JSON or UTF-8."
+                    ) from None
+                except OPENAI_TRANSPORT_ERRORS as exc:
+                    raise map_openai_exception(exc, secrets=secrets, is_stream=True) from None
+
+                saw_any_event = True
                 token_usage = _extract_token_usage(getattr(event, "usage", None))
                 if token_usage is not None:
                     yield ChatMessageStreamDelta(content="", token_usage=token_usage)
@@ -455,59 +492,23 @@ class GMICloudModel(OpenAIModel):
                         raise GMIInvalidResponseError("GMI Cloud stream event is missing 'delta'.")
                     continue
 
-                tool_call_deltas: list[ChatMessageToolCallStreamDelta] | None = None
-                raw_tc_deltas = getattr(delta, "tool_calls", None)
-                if raw_tc_deltas:
-                    tool_call_deltas = []
-                    for tc_delta in raw_tc_deltas:
-                        fn = getattr(tc_delta, "function", None)
-                        fn_obj = (
-                            ChatMessageToolCallFunction(
-                                name=getattr(fn, "name", None) or "",
-                                arguments=getattr(fn, "arguments", None) or "",
-                            )
-                            if fn is not None
-                            else None
-                        )
-                        tool_call_deltas.append(
-                            ChatMessageToolCallStreamDelta(
-                                index=getattr(tc_delta, "index", None),
-                                id=getattr(tc_delta, "id", None),
-                                type=getattr(tc_delta, "type", None),
-                                function=fn_obj,
-                            )
-                        )
-
+                tool_call_deltas = _extract_tool_call_stream_deltas(
+                    getattr(delta, "tool_calls", None)
+                )
                 chunk_content = getattr(delta, "content", None)
-                if active_stops and isinstance(chunk_content, str):
-                    pending_text += chunk_content
-                    earliest_idx = -1
-                    for stop_seq in active_stops:
-                        idx = pending_text.find(stop_seq)
-                        if idx != -1 and (earliest_idx == -1 or idx < earliest_idx):
-                            earliest_idx = idx
-                    if earliest_idx != -1:
-                        prefix = pending_text[:earliest_idx]
-                        pending_text = ""
-                        stopped = True
-                        if prefix or tool_call_deltas:
+
+                if stop_filter.active and isinstance(chunk_content, str):
+                    emit_text, matched_stop = stop_filter.feed(chunk_content)
+                    if matched_stop:
+                        if emit_text or tool_call_deltas:
                             yield ChatMessageStreamDelta(
-                                content=prefix or None,
+                                content=emit_text or None,
                                 tool_calls=tool_call_deltas,
                             )
                         break
-
-                    safe_len = len(pending_text) - (max_stop_len - 1)
-                    if safe_len > 0:
-                        emit_text = pending_text[:safe_len]
-                        pending_text = pending_text[safe_len:]
+                    if emit_text or tool_call_deltas:
                         yield ChatMessageStreamDelta(
-                            content=emit_text,
-                            tool_calls=tool_call_deltas,
-                        )
-                    elif tool_call_deltas:
-                        yield ChatMessageStreamDelta(
-                            content=None,
+                            content=emit_text or None,
                             tool_calls=tool_call_deltas,
                         )
                 elif chunk_content is not None or tool_call_deltas is not None:
@@ -515,13 +516,17 @@ class GMICloudModel(OpenAIModel):
                         content=chunk_content,
                         tool_calls=tool_call_deltas,
                     )
-        except GMICloudError:
-            raise
-        except Exception as exc:
-            raise map_openai_exception(exc, secrets=secrets, is_stream=True) from None
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                close_fn()
 
-        if pending_text and not stopped:
-            yield ChatMessageStreamDelta(content=pending_text)
+        if not saw_any_event:
+            raise GMIInvalidResponseError("GMI Cloud stream closed without emitting any events.")
+
+        tail = stop_filter.flush()
+        if tail:
+            yield ChatMessageStreamDelta(content=tail)
 
     def list_models(self, *, timeout: float | None = None) -> list[GMIModelInfo]:
         """Fetch available models from `GET {base_url}/models`.
@@ -534,26 +539,29 @@ class GMICloudModel(OpenAIModel):
         )
         url = f"{self._config.base_url}/models"
         headers = {**self._extra_headers, **self._config.auth_headers()}
-        secrets = (self._config.api_key,)
+        secrets = self._config.secrets()
 
-        try:
-            if self._http_client is not None:
-                response = self._http_client.get(
+        if self._http_client is not None:
+            payload, _ = send_json_request(
+                self._http_client,
+                "GET",
+                url,
+                headers=headers,
+                timeout=effective_timeout,
+                context="GET /models",
+                secrets=secrets,
+            )
+        else:
+            with httpx.Client(timeout=effective_timeout, follow_redirects=False) as temp_client:
+                payload, _ = send_json_request(
+                    temp_client,
+                    "GET",
                     url,
                     headers=headers,
                     timeout=effective_timeout,
-                    follow_redirects=False,
+                    context="GET /models",
+                    secrets=secrets,
                 )
-            else:
-                with httpx.Client(timeout=effective_timeout, follow_redirects=False) as temp_client:
-                    response = temp_client.get(url, headers=headers, follow_redirects=False)
-        except GMICloudError:
-            raise
-        except Exception as exc:
-            raise map_httpx_exception(exc, secrets=secrets, is_stream=False) from None
-
-        raise_for_gmi_status(response, secrets=secrets)
-        payload = decode_json_response(response, context="GET /models", secrets=secrets)
 
         data = payload.get("data")
         if not isinstance(data, list):
@@ -565,6 +573,33 @@ class GMICloudModel(OpenAIModel):
             )
 
         return [GMIModelInfo.from_dict(item) for item in data]
+
+
+def _extract_tool_call_stream_deltas(
+    raw_tc_deltas: Any,
+) -> list[ChatMessageToolCallStreamDelta] | None:
+    if not raw_tc_deltas:
+        return None
+    tool_call_deltas: list[ChatMessageToolCallStreamDelta] = []
+    for tc_delta in raw_tc_deltas:
+        fn = getattr(tc_delta, "function", None)
+        fn_obj = (
+            ChatMessageToolCallFunction(
+                name=getattr(fn, "name", None) or "",
+                arguments=getattr(fn, "arguments", None) or "",
+            )
+            if fn is not None
+            else None
+        )
+        tool_call_deltas.append(
+            ChatMessageToolCallStreamDelta(
+                index=getattr(tc_delta, "index", None),
+                id=getattr(tc_delta, "id", None),
+                type=getattr(tc_delta, "type", None),
+                function=fn_obj,
+            )
+        )
+    return tool_call_deltas
 
 
 __all__ = ["GMICloudModel"]

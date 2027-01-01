@@ -64,12 +64,20 @@ def validate_base_url(url: str, name: str = "base_url") -> str:
         raise GMIConfigError(f"{name} must not contain control characters or newlines.")
     if not url.isascii():
         raise GMIConfigError(f"{name} must contain only ASCII characters.")
+    if any(ch.isspace() for ch in url):
+        raise GMIConfigError(f"{name} must not contain whitespace.")
 
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"}:
         raise GMIConfigError(f"{name} must use http or https scheme.")
     if not parsed.netloc or not parsed.hostname:
         raise GMIConfigError(f"{name} must include a valid host.")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise GMIConfigError(f"{name} contains an invalid port.") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise GMIConfigError(f"{name} contains an invalid port.")
     if parsed.username is not None or parsed.password is not None:
         raise GMIConfigError(f"{name} must not contain embedded credentials.")
     if parsed.query or parsed.fragment:
@@ -145,13 +153,20 @@ class GMICloudConfig:
         object.__setattr__(self, "timeout", validated_timeout)
 
     def __repr__(self) -> str:
+        org_repr = _REDACTED if self.organization_id is not None else None
         return (
             f"GMICloudConfig(base_url={self.base_url!r}, "
             f"router_base_url={self.router_base_url!r}, "
-            f"organization_id={self.organization_id!r}, "
+            f"organization_id={org_repr!r}, "
             f"timeout={self.timeout!r}, "
             f"api_key={_REDACTED!r})"
         )
+
+    def secrets(self) -> tuple[str, ...]:
+        """Return credential and sensitive header values to redact from logs and errors."""
+        if self.organization_id is not None:
+            return (self.api_key, self.organization_id)
+        return (self.api_key,)
 
     def auth_headers(self) -> dict[str, str]:
         """Return HTTP authorization headers for GMI Cloud API requests."""

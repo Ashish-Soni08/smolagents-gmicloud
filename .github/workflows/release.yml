@@ -12,6 +12,9 @@ on:
         type: boolean
         default: true
 
+permissions:
+  contents: read
+
 jobs:
   build-and-verify:
     name: Build and verify package
@@ -30,19 +33,45 @@ jobs:
           python -m pip install --upgrade pip
           pip install build twine
 
-      - name: Verify tag matches package version
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Verify package version consistency and tag alignment
         run: |
           python - <<'PY'
+          import ast
           import os
+          import pathlib
           import tomllib
 
-          tag = os.environ["GITHUB_REF_NAME"]
           with open("pyproject.toml", "rb") as fh:
               version = tomllib.load(fh)["project"]["version"]
-          expected = f"v{version}"
-          assert tag == expected, f"Git tag {tag!r} does not match pyproject.toml version {expected!r}"
-          print(f"Verified tag {tag} matches pyproject.toml version {version}")
+
+          init_tree = ast.parse(
+              pathlib.Path("src/smolagents_gmicloud/__init__.py").read_text(encoding="utf-8")
+          )
+          pkg_version = None
+          for node in init_tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          assert isinstance(node.value, ast.Constant) and isinstance(
+                              node.value.value, str
+                          ), "__version__ must be a string literal"
+                          pkg_version = node.value.value
+
+          assert pkg_version == version, (
+              f"smolagents_gmicloud.__version__ ({pkg_version!r}) does not match "
+              f"pyproject.toml version ({version!r})"
+          )
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag = os.environ["GITHUB_REF_NAME"]
+              expected = f"v{version}"
+              assert tag == expected, (
+                  f"Git tag {tag!r} does not match pyproject.toml version {expected!r}"
+              )
+              print(f"Verified tag {tag} matches pyproject.toml and __version__ ({version})")
+          else:
+              print(f"Verified __version__ matches pyproject.toml ({version}) on non-tag ref {ref!r}")
           PY
 
       - name: Build distributions
@@ -60,7 +89,9 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: build-and-verify
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

@@ -318,3 +318,27 @@ def test_code_agent_with_gmi_router_model_non_streaming_and_streaming_offline() 
     assert stream_result == 35
     assert router.last_routing_metadata is not None
     assert router.last_routing_metadata.recommendation_id == "rec_code_stream_2"
+
+
+def test_tool_calling_agent_with_gmi_router_model_fails_fast_with_config_error() -> None:
+    import pytest
+    from smolagents.utils import AgentGenerationError
+
+    from smolagents_gmicloud import GMIConfigError
+
+    def fail_if_called(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Router should reject ToolCallingAgent before sending HTTP requests")
+
+    with (
+        make_mock_client(fail_if_called) as http_client,
+        GMIRouterModel(
+            mode="balanced",
+            api_key=TEST_API_KEY,
+            router_base_url=TEST_ROUTER_URL,
+            http_client=http_client,
+        ) as router,
+    ):
+        agent = ToolCallingAgent(tools=[multiply], model=router, max_steps=3)
+        with pytest.raises(AgentGenerationError, match="tools_to_call_from") as exc_info:
+            agent.run("Multiply 6 by 7.")
+        assert isinstance(exc_info.value.__cause__, GMIConfigError)

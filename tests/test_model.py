@@ -434,3 +434,117 @@ def test_model_config_validation_and_to_dict_roundtrip(monkeypatch: pytest.Monke
         assert restored.timeout == 45.0
     finally:
         restored.close()
+
+
+def test_model_rejects_http_client_inside_client_kwargs() -> None:
+    with (
+        httpx.Client(follow_redirects=False) as custom_hc,
+        pytest.raises(GMIConfigError, match="http_client"),
+    ):
+        GMICloudModel(
+            api_key=TEST_API_KEY,
+            base_url=TEST_BASE_URL,
+            client_kwargs={"http_client": custom_hc},
+        )
+
+
+def test_model_generate_invalid_utf8_200_maps_to_invalid_response_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"\xff\xfe\xfd",
+            headers={"Content-Type": "application/json"},
+        )
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMICloudModel(
+            api_key=TEST_API_KEY,
+            base_url=TEST_BASE_URL,
+            http_client=http_client,
+            max_retries=0,
+        ) as model,
+    ):
+        with pytest.raises(GMIInvalidResponseError) as exc_info:
+            model.generate([{"role": "user", "content": "hi"}])
+        assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize("sse_body", [b"", b"data: [DONE]\n\n"])
+def test_model_generate_stream_rejects_empty_and_done_only_streams(sse_body: bytes) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=sse_body,
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMICloudModel(
+            api_key=TEST_API_KEY,
+            base_url=TEST_BASE_URL,
+            http_client=http_client,
+            max_retries=0,
+        ) as model,
+        pytest.raises(GMIInvalidResponseError, match="without emitting any events"),
+    ):
+        list(model.generate_stream([{"role": "user", "content": "hi"}]))
+
+
+def test_model_generate_stream_propagates_consumer_exception_unmodified() -> None:
+    sse = make_sse_bytes(
+        [
+            (
+                None,
+                {
+                    "id": "chatcmpl-c1",
+                    "object": "chat.completion.chunk",
+                    "created": 1735600000,
+                    "model": MODEL_DEEPSEEK_V4_FLASH,
+                    "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}],
+                },
+            ),
+            (None, "[DONE]"),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    with (
+        make_mock_client(handler) as http_client,
+        GMICloudModel(
+            api_key=TEST_API_KEY,
+            base_url=TEST_BASE_URL,
+            http_client=http_client,
+        ) as model,
+        pytest.raises(RuntimeError, match="consumer boom"),
+    ):
+        for delta in model.generate_stream([{"role": "user", "content": "hi"}]):
+            assert delta.content == "hello"
+            raise RuntimeError("consumer boom")
+
+
+def test_model_to_dict_preserves_rate_limit_retry_and_default_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GMI_API_KEY", TEST_API_KEY)
+    with GMICloudModel(
+        model_id=MODEL_QWEN_3_8_MAX,
+        base_url=TEST_BASE_URL,
+        requests_per_minute=30.0,
+        retry=True,
+        client_kwargs={"default_headers": {"X-Custom-App": "demo-app"}},
+    ) as original:
+        d = original.to_dict()
+        assert d["requests_per_minute"] == 30.0
+        assert d["retry"] is True
+        assert d["client_kwargs"] == {"default_headers": {"X-Custom-App": "demo-app"}}
+
+    with GMICloudModel.from_dict(d) as restored:
+        assert restored.to_dict()["requests_per_minute"] == 30.0
+        assert restored.to_dict()["retry"] is True
+        assert restored.to_dict()["client_kwargs"] == {
+            "default_headers": {"X-Custom-App": "demo-app"}
+        }
